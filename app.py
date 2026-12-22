@@ -231,16 +231,25 @@ def _click_turnstile(sb, locate_timeout=10) -> bool:
         print(f"⚠️ 底层点击失败: {e}")
         return False
 
+def _wait_turnstile_token(sb, seconds=3) -> bool:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if turnstile_token(sb):
+            return True
+        time.sleep(0.5)
+    return False
+
 def click_turnstile(sb) -> bool:
-    # 优先使用 SeleniumBase 内置的 UC 点击（会自动处理窗口偏移，最可靠）
+    # 依次尝试各种点击方式，只有真正拿到 token 才算成功（避免 uc_gui 未命中时直接返回）
     try:
         if hasattr(sb, "uc_gui_click_captcha"):
             print("🖱️ 调用 SeleniumBase uc_gui_click_captcha ...")
             sb.uc_gui_click_captcha()
-            return True
+            if _wait_turnstile_token(sb, 3):
+                return True
     except Exception as e:
         print(f"⚠️ uc_gui_click_captcha 失败: {e}")
-    if _click_turnstile(sb):
+    if _click_turnstile(sb) and _wait_turnstile_token(sb, 3):
         return True
     coords = js(sb, TS_COORDS_JS)
     if coords:
@@ -248,15 +257,18 @@ def click_turnstile(sb) -> bool:
             if hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
                 print(f"🖱️ 坐标点击 Turnstile ({coords['cx']},{coords['cy']})")
                 sb.cdp.gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
-                return True
+                if _wait_turnstile_token(sb, 3):
+                    return True
         except Exception as e:
             print(f"⚠️ 坐标点击失败: {e}")
     try:
         if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
             print("🖱️ 兜底调用cdp点击 ...")
             sb.cdp.click_captcha()
-            return True
-        print("⚠️ 当前 SeleniumBase 版本无 sb.cdp.click_captcha")
+            if _wait_turnstile_token(sb, 3):
+                return True
+        else:
+            print("⚠️ 当前 SeleniumBase 版本无 sb.cdp.click_captcha")
     except Exception as e:
         print(f"⚠️ click_captcha 出错: {e}")
     return False
