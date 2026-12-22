@@ -232,6 +232,14 @@ def _click_turnstile(sb, locate_timeout=10) -> bool:
         return False
 
 def click_turnstile(sb) -> bool:
+    # 优先使用 SeleniumBase 内置的 UC 点击（会自动处理窗口偏移，最可靠）
+    try:
+        if hasattr(sb, "uc_gui_click_captcha"):
+            print("🖱️ 调用 SeleniumBase uc_gui_click_captcha ...")
+            sb.uc_gui_click_captcha()
+            return True
+    except Exception as e:
+        print(f"⚠️ uc_gui_click_captcha 失败: {e}")
     if _click_turnstile(sb):
         return True
     coords = js(sb, TS_COORDS_JS)
@@ -277,7 +285,34 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
 def handle_turnstile(sb) -> bool:
     print("🛡️ 处理 Turnstile 验证...")
     return solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8)
-    
+
+# 读取登录页上的错误提示，便于在通知里给出真实原因
+LOGIN_ERROR_HINTS = (
+    "please complete the captcha",
+    "captcha",
+    "invalid email or password",
+    "invalid password",
+    "incorrect",
+    "too many",
+    "rate limit",
+    "try again later",
+    "blocked",
+    "not found",
+)
+
+def read_login_error(sb) -> str:
+    try:
+        body = sb.get_text("body")
+    except Exception:
+        return ""
+    for line in str(body).splitlines():
+        line = line.strip()
+        low = line.lower()
+        if 0 < len(line) <= 160 and any(h in low for h in LOGIN_ERROR_HINTS):
+            return line
+    return ""
+
+
 # 获取当前出口ip
 def get_current_ip(proxy_server: str = "") -> str:
     proxies = None
@@ -366,6 +401,7 @@ def main():
             print(f"⚠️ 获取出口 IP 失败: {e}")
 
         login_ok = False
+        login_error = ""
 
         # 账号密码登录（密码不过期，唯一登录方式；整段兜异常，失败只标记 login_ok=False 走统一失败通知）
         if EMAIL and PASSWORD:
@@ -374,15 +410,21 @@ def main():
                 print(f"🌐 访问 {BASE_URL}/login")
                 sb.open(f"{BASE_URL}/login")
                 sb.wait_for_ready_state_complete()
-                sb.sleep(3)
-                sb.click('button[type="submit"]') # 点击 Continue with email 按钮
-                sb.sleep(12)  # 等待页面加载
+                sb.sleep(2)
+
+                # 第一步：先填写邮箱，再点 “Continue with email” 进入密码步骤
+                sb.wait_for_element_visible('input[type="email"]', timeout=25)
                 print(f"📧 填写邮箱...")
                 sb.input('input[type="email"]', EMAIL)
                 sb.sleep(1)
+                sb.click('button[type="submit"]')  # Continue with email
+                print("🖱️ 已点击 Continue with email")
+
+                # 第二步：等待密码框出现后填写密码
+                sb.wait_for_element_visible('input[type="password"]', timeout=30)
                 print(f"🔑 填写密码...")
                 sb.input('input[type="password"]', PASSWORD)
-                sb.sleep(3)
+                sb.sleep(1)
 
                 if wait_turnstile_present(sb):
                     if not handle_turnstile(sb):
@@ -392,31 +434,52 @@ def main():
                             sb.sleep(4)
                         except Exception as e:
                             print(f"⚠️ 兜底点击失败: {e}")
-                        # sb.save_screenshot("turnstile_failed.png")
                 else:
                     print("ℹ️ 未检测到 Turnstile")
+
                 sb.sleep(1)
-                sb.click('button[type="submit"]') # 点击登录按钮
+                # 精确点击 “Sign in”，避免误点到 “Create one with your email”
+                try:
+                    sb.click('button:contains("Sign in")', timeout=10)
+                except Exception:
+                    sb.click('button[type="submit"]')
                 print("🖱️ 提交登录按钮")
                 sb.sleep(6)  # 等待页面加载
                 sb.wait_for_ready_state_complete()
-                sb.open(f"{BASE_URL}/dash/billings")
-                sb.wait_for_ready_state_complete()
-                sb.sleep(3)
-                current_url = sb.get_current_url()
-                current_title = sb.get_title()
-                print(f"📝 当前URL: {current_url}, Title: {current_title}")
 
-                if "/dash/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
-                    login_ok = True
-                    print("✅ Password 登录成功,当前已到达账单页")
+                after_url = sb.get_current_url()
+                print(f"📝 登录后URL: {after_url}")
+                if "/login/2fa" in after_url:
+                    login_error = "需要两步验证(2FA)，脚本无法自动完成"
+                elif "/login" in after_url or "error=" in after_url:
+                    login_error = read_login_error(sb) or f"登录失败，未通过验证 (URL: {after_url})"
                 else:
-                    print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
+                    # 已离开登录页，打开账单页做最终确认
+                    sb.open(f"{BASE_URL}/dash/billings")
+                    sb.wait_for_ready_state_complete()
+                    sb.sleep(3)
+                    current_url = sb.get_current_url()
+                    current_title = sb.get_title()
+                    print(f"📝 当前URL: {current_url}, Title: {current_title}")
+                    if "/dash/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
+                        login_ok = True
+                        print("✅ Password 登录成功,当前已到达账单页")
+                    else:
+                        login_error = read_login_error(sb) or f"登录后仍未到达账单页 (URL: {current_url})"
             except Exception as e:
-                    print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
+                login_error = f"{type(e).__name__}: {str(e)[:150]}"
+                print(f"❌ Password 登录过程异常: {login_error}")
+            finally:
+                if not login_ok:
+                    try:
+                        sb.save_screenshot("login_failed.png")
+                        print("📸 已保存失败截图: login_failed.png")
+                    except Exception:
+                        pass
 
         if not login_ok:
-            send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
+            print(f"❌ 登录失败: {login_error or 'Password 登录失败'}")
+            send_telegram_message(format_notification("❌ 登录失败", error=login_error or "Password 登录失败"))
             return
 
         # 提取当前到期日期
